@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Family tree</title>
+<link rel="icon" href="data:,">
+<style id="lockStyle">
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; color-scheme: light; background: #faf6ee; color: #2b2620; font: 17px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  form { width: 100%; max-width: 380px; }
+  h1 { font: 600 32px/1.2 "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; margin: 0 0 18px; }
+  label span, .remember span { display: block; color: #6a6156; font-size: 15px; }
+  #password { width: 100%; margin: 12px 0; padding: 13px 16px; font: inherit; color: inherit; background: #fffdf8; border: 1px solid #b9ab95; border-radius: 12px; }
+  .remember { display: flex; gap: 10px; align-items: flex-start; margin: 4px 0 18px; }
+  .remember input { width: 20px; height: 20px; margin: 3px 0 0; flex: none; }
+  #enter { width: 100%; padding: 13px; font: inherit; font-weight: 600; color: #fffdf8; background: #8a3f1d; border: 0; border-radius: 12px; cursor: pointer; }
+  #enter:disabled { opacity: .6; }
+  #show { font: inherit; font-size: 15px; color: #8a3f1d; background: none; border: 0; padding: 0 0 12px; text-decoration: underline; cursor: pointer; }
+  #message { min-height: 3em; margin: 14px 0 0; }
+  :focus-visible { outline: 3px solid #2b2620; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<form id="lock">
+  <h1>Family tree</h1>
+  <label for="password">Enter the family password</label>
+  <input id="password" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+  <button type="button" id="show">Show password</button>
+  <label class="remember"><input id="remember" type="checkbox" checked><div>Remember on this device</div></label>
+  <button id="enter">Open</button>
+  <p id="message" role="status"></p>
+</form>
+<script>
+// The family site is inside site.bin, encrypted by tools/publish.py. This page asks for the
+// password, decrypts it in the browser and puts the site in place of this form.
+(() => {
+  'use strict';
+  const $ = id => document.getElementById(id), STORE = 'family_tree_2_key';  // the other family site shares this address, so the name must differ
+  const say = text => { $('message').textContent = text; };
+  const tidy = p => p.normalize('NFKC').replace(/\s+/g, '').replace(/^[-‐‑‒–—−]+/, '');  // same rule as publish.py
+  const toText = bytes => btoa(String.fromCharCode(...bytes));
+  const toBytes = text => Uint8Array.from(atob(text), c => c.charCodeAt(0));
+  // Remembered on this device if they asked for it, and otherwise only until this tab is closed.
+  const store = {
+    get() { try { return localStorage.getItem(STORE) || sessionStorage.getItem(STORE); } catch { return null; } },
+    set(v, stay) { try { localStorage.removeItem(STORE); sessionStorage.removeItem(STORE); if (v) (stay ? localStorage : sessionStorage).setItem(STORE, v); } catch {} },
+  };
+  let loading;
+  const load = () => loading ||= fetch('site.bin', { cache: 'no-cache' }).then(async r => {
+    if (!r.ok) throw Error(r.status);
+    const b = new Uint8Array(await r.arrayBuffer());
+    return { salt: b.slice(0, 16), iv: b.slice(16, 28), body: b.slice(28) };
+  }).catch(e => { loading = null; throw e; });
+
+  async function keyFrom(password, salt) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(tidy(password)), 'PBKDF2', false, ['deriveBits']);
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 600000 }, base, 256));
+  }
+  async function decrypt(raw, box) {  // fails if the key is wrong or the file was altered
+    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['decrypt']);
+    return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: box.iv }, key, box.body)));
+  }
+  function open(site) {
+    window.unlocked = {};
+    for (const [path, text] of Object.entries(site.files))
+      window.unlocked[path] = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    // The site calls this for each picture as it comes into view.
+    const images = {}, key = crypto.subtle.importKey('raw', toBytes(site.imageKey), 'AES-GCM', false, ['decrypt']);
+    const get = async path => {
+      const r = await fetch('i/' + site.images[path]);
+      if (!r.ok) throw Error(r.status);
+      const b = new Uint8Array(await r.arrayBuffer());
+      const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b.slice(0, 12), additionalData: new TextEncoder().encode(path) }, await key, b.slice(12));
+      return URL.createObjectURL(new Blob([plain], { type: { png: 'image/png', webp: 'image/webp' }[path.split('.').at(-1)] || 'image/jpeg' }));
+    };
+    window.openFile = path => images[path] ||= get(path).catch(e => { delete images[path]; throw e; });
+    const add = (tag, text, where) => { const e = document.createElement(tag); e.textContent = text; where.append(e); };
+    $('lockStyle').remove();
+    document.title = site.title;
+    document.body.innerHTML = site.body;
+    for (const css of site.styles) add('style', css, document.head);
+    for (const js of site.scripts) add('script', js, document.body);
+  }
+
+  $('show').addEventListener('click', () => {
+    const hidden = $('password').type === 'password';
+    $('password').type = hidden ? 'text' : 'password';
+    $('show').textContent = hidden ? 'Hide password' : 'Show password';
+  });
+  $('lock').addEventListener('submit', async e => {
+    e.preventDefault();
+    $('enter').disabled = true; say('Opening…');
+    let box;
+    try { box = await load(); } catch {
+      say('Could not load the family tree. Check your connection and try again.');
+      $('enter').disabled = false; return;
+    }
+    const raw = await keyFrom($('password').value, box.salt);
+    const site = await decrypt(raw, box).catch(() => null);
+    $('enter').disabled = false;
+    if (!site) { say('That password didn’t work. Capital letters matter.'); $('password').select(); return; }
+    store.set(toText(box.salt) + ' ' + toText(raw), $('remember').checked);
+    open(site);
+  });
+
+  if (!window.crypto?.subtle) { say('This browser can’t open the family tree. Try an up-to-date Safari or Chrome.'); $('enter').disabled = true; return; }
+  const [salt, key] = (store.get() || '').split(' ');
+  if (key) {
+    say('Opening…');
+    load().then(async box => {
+      const site = toText(box.salt) === salt && await decrypt(toBytes(key), box).catch(() => null);
+      if (site) open(site); else { store.set(''); say('The password has changed. Please enter the new one.'); }
+    }).catch(() => say('Could not load the family tree. Reload the page to try again.'));
+  } else load().catch(() => {});
+})();
+</script>
+</body>
+</html>
